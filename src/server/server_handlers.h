@@ -37,10 +37,10 @@ static void broadcast_hello_to_peers(
       continue;
 
     auto frame_copy = std::make_shared<const std::vector<unsigned char>>(frame);
-    async_write_frame(
-        kv.second->stream, frame_copy,
+    kv.second->send_frame(
+        frame_copy,
         [ts, sender_name = sender ? sender->username : "(null)",
-         target_name = kv.first](const std::error_code &ec, std::size_t) {
+         target_name = kv.first](const std::error_code &ec) {
           if (ec)
             std::cerr << "[" << ts << "] [SERVER] Broadcast hello -> "
                       << target_name << " FAILED: " << ec.message() << "\n";
@@ -121,18 +121,19 @@ handle_hello_message(std::shared_ptr<ClientState> client, ParsedView p,
     Parsed p2 = parse_payload(existing_hello.data() + 4, existing_payload_len);
 
     std::vector<unsigned char> empty_encaps;
-    std::vector<unsigned char> empty_target_fp;
+    const std::vector<unsigned char> recipient_fp =
+        from_hex(client->fingerprint_hex);
     auto stripped =
         build_hello(p2.username, ALGO_KYBER512, p2.eph_pk, p2.id_alg,
-                    p2.identity_pk, p2.signature, empty_encaps,
-                    empty_target_fp, p2.session_id);
+                    p2.identity_pk, p2.signature, empty_encaps, recipient_fp,
+                    p2.session_id);
 
     auto frame_copy =
         std::make_shared<const std::vector<unsigned char>>(stripped);
-    async_write_frame(client->stream, frame_copy,
+    client->send_frame(frame_copy,
                       [ts, p2_uname = p2.username, uname,
                        p2_fp = compute_fingerprint_hex(p2.identity_pk)](
-                          const std::error_code &ec, std::size_t) {
+                          const std::error_code &ec) {
                         if (ec) {
                           std::cerr
                               << "[" << ts
@@ -196,8 +197,8 @@ handle_chat_message(std::shared_ptr<ClientState> client, ParsedView p,
   if (dst) {
     auto frame_copy =
         std::make_shared<const std::vector<unsigned char>>(*frame.v);
-    async_write_frame(
-        dst->stream, frame_copy, [](const std::error_code &ec, std::size_t) {
+    dst->send_frame(
+        frame_copy, [](const std::error_code &ec) {
           if (ec)
             std::cerr << "[" << get_current_timestamp_ms()
                       << "] handle_chat_message: async_write_frame failed: "
@@ -222,8 +223,8 @@ handle_list_request(std::shared_ptr<ClientState> client,
 
   auto resp = build_list_response(users);
   auto resp_copy = std::make_shared<const std::vector<unsigned char>>(resp);
-  async_write_frame(
-      client->stream, resp_copy, [](const std::error_code &ec, std::size_t) {
+  client->send_frame(
+      resp_copy, [](const std::error_code &ec) {
         if (ec)
           std::cerr << "[" << get_current_timestamp_ms()
                     << "] handle_list_request: async_write_frame failed: "
@@ -314,8 +315,8 @@ handle_pubkey_request(std::shared_ptr<ClientState> client, const Parsed &p,
         auto resp_copy =
             std::make_shared<const std::vector<unsigned char>>(std::move(resp));
 
-        async_write_frame(client->stream, resp_copy,
-                          [](const std::error_code &ec, std::size_t) noexcept {
+        client->send_frame(resp_copy,
+                          [](const std::error_code &ec) noexcept {
                             if (ec) [[unlikely]]
                               std::cerr
                                   << "[" << get_current_timestamp_ms()

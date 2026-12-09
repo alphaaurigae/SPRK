@@ -86,6 +86,12 @@ if(ENABLE_DEPENDENCY_GENERATION)
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -MMD -MP")
 endif()
 
+option(ENABLE_TSAN "ThreadSanitizer build (replaces the ASan/UBSan suite; they cannot be combined)" OFF)
+if(ENABLE_TSAN)
+    set(ENABLE_SANITIZERS OFF CACHE BOOL "Enable sanitizer compile flags for runtime debugging" FORCE)
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fsanitize=thread")
+endif()
+
 option(ENABLE_SANITIZERS "Enable sanitizer compile flags for runtime debugging" ON)
 if(ENABLE_SANITIZERS)
     set(COMMON_SANITIZERS
@@ -145,9 +151,14 @@ else()
     add_definitions(-DDISABLE_LOGGING)
 endif()
 
+set(SPRK_REKEY_INTERVAL "1024" CACHE STRING "Messages per peer before the ephemeral key rotates (lower only for tests)")
+add_compile_definitions(SPRK_REKEY_INTERVAL=${SPRK_REKEY_INTERVAL})
+
+set(SPRK_BIN_DIR "${CMAKE_SOURCE_DIR}/bin" CACHE PATH "Output directory for built executables")
+
 set(SRC_DIR ${CMAKE_SOURCE_DIR}/src)
 set(BUILD_DIR ${CMAKE_BINARY_DIR}/build)
-set(BIN_DIR ${CMAKE_SOURCE_DIR}/bin)
+set(BIN_DIR ${SPRK_BIN_DIR})
 
 include_directories(
     ${SRC_DIR}
@@ -213,6 +224,30 @@ endfunction()
 add_feature_executable(${BIN1} ${SRC_DIR}/${BIN1}/main.cpp)
 add_feature_executable(${BIN2} ${SRC_DIR}/${BIN2}/main.cpp)
 add_feature_executable(${BIN3} ${SRC_DIR}/${BIN3}/main.cpp)
+
+option(BUILD_TESTS "Build unit/regression tests (ctest)" ON)
+if(BUILD_TESTS)
+    enable_testing()
+    function(add_sprk_test TEST_NAME TEST_SOURCE)
+        add_executable(${TEST_NAME} ${TEST_SOURCE})
+        target_link_libraries(${TEST_NAME} PRIVATE ${LIBS_MAIN} ${OPENSSL_LIBRARIES})
+        target_include_directories(${TEST_NAME} PRIVATE ${OPENSSL_INCLUDE_DIR})
+        target_compile_definitions(${TEST_NAME} PRIVATE SPRK_TEST_NEW_API=1)
+        set_target_properties(${TEST_NAME} PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY ${BIN_DIR}/tests
+        )
+        if(OPENSSL_ROOT_DIR)
+            set_target_properties(${TEST_NAME} PROPERTIES
+                BUILD_WITH_INSTALL_RPATH TRUE
+                INSTALL_RPATH "${OPENSSL_ROOT_DIR}/lib64;${OPENSSL_ROOT_DIR}/lib"
+            )
+        endif()
+        add_test(NAME ${TEST_NAME} COMMAND ${TEST_NAME})
+    endfunction()
+
+    add_sprk_test(test_client_state ${CMAKE_SOURCE_DIR}/tests/test_client_state.cpp)
+    add_sprk_test(test_timers ${CMAKE_SOURCE_DIR}/tests/test_timers.cpp)
+endif()
 
 file(MAKE_DIRECTORY ${BUILD_DIR})
 file(MAKE_DIRECTORY ${BIN_DIR})

@@ -1,13 +1,15 @@
 build/
+build_*/
 bin/
+bin_*/
 src_old*
 .cache/
 *.key
 *.sk.pem
 *.sk.raw
 *.srl
-sample/
-sample/sample_test_cert/
+/sample/
+/sample/sample_test_cert/
 codeql
 codeql_report
 .codeql_db

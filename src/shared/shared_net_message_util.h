@@ -2,6 +2,7 @@
 #define SHARED_NET_MESSAGE_UTIL_H
 
 #include "shared_common_crypto.h"
+#include "shared_net_rekey_util.h"
 
 #include <cstdint>
 #include <mutex>
@@ -13,6 +14,7 @@ template <typename T> struct PeerMap;
 struct MessageContext {
   std::vector<unsigned char> aad;
   uint32_t seq = 0;
+  uint64_t epoch = 0;
   secure_vector session_key;
   std::string shortfp = "(no fp)";
   std::string target_username = "(unknown)";
@@ -32,7 +34,11 @@ inline MessageContext prepare_message_context(const std::string &recipient_fp,
   auto &pi = it->second;
   if (!pi.ready)
     return ctx;
-  ctx.seq = pi.send_seq;
+  const auto reserved = reserve_send_seq(pi.send_seq);
+  if (!reserved)
+    return ctx;
+  ctx.seq = *reserved;
+  ctx.epoch = pi.epoch;
   ctx.session_key = pi.keys.send_key;
   ctx.target_username = pi.username;
   const std::string hexfp = pi.peer_fp_hex;

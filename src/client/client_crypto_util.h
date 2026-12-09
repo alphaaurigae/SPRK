@@ -17,7 +17,8 @@
 
 struct PeerInfo;
 
-static void send_current_hello_announcement() {
+static void
+send_targeted_hello_announcement(std::span<const unsigned char> target_fp) {
   std::vector<unsigned char> sig_data;
   sig_data.reserve(peer_globals::my_eph_pk().size() +
                    peer_globals::session_id().size() +
@@ -43,15 +44,17 @@ static void send_current_hello_announcement() {
       std::vector<unsigned char>(peer_globals::my_eph_pk().begin(),
                                 peer_globals::my_eph_pk().end()),
       ALGO_MLDSA87, identity_pk_vec, signature_vec,
-      std::vector<unsigned char>{}, std::vector<unsigned char>{},
+      std::vector<unsigned char>{},
+      std::vector<unsigned char>(target_fp.begin(), target_fp.end()),
       peer_globals::session_id());
 
   auto frame_ptr = std::make_shared<std::vector<unsigned char>>(hello_frame);
   const std::lock_guard<std::mutex> io_lk(runtime_globals::ssl_io_mtx());
-  if (!runtime_globals::ssl_stream())
-    return;
-  async_write_frame(runtime_globals::ssl_stream(), frame_ptr,
-                    [frame_ptr](const std::error_code &, std::size_t) {});
+  (void)runtime_globals::enqueue_frame_locked(frame_ptr);
+}
+
+static void send_current_hello_announcement() {
+  send_targeted_hello_announcement({});
 }
 
 static void rotate_ephemeral_if_needed(const std::string &peer_fp) {
@@ -79,15 +82,8 @@ static void rotate_ephemeral_if_needed(const std::string &peer_fp) {
   // reaction toward them. Resetting every peer here, combined with the
   // responder-side reflex resend in client_message_util.h's handle_hello,
   // makes every affected relationship redo its KEM exchange correctly.
-  for (auto &kv : peer_globals::peers()) {
-    auto &other = kv.second;
-    other.ready = false;
-    other.sent_hello = false;
-    other.send_seq = 0;
-    other.recv_seq = 0;
-    other.keys.send_key.clear();
-    other.keys.recv_key.clear();
-  }
+  for (auto &kv : peer_globals::peers())
+    kv.second.reset_channel();
 
   dev_println("[" + std::to_string(ms) +
               "] rotated ephemeral key for peer_fp " + peer_fp);
@@ -182,21 +178,21 @@ static bool try_handle_decaps_and_set_ready(PeerInfo &pi, const Parsed &p,
                                             KeyContextView key_context,
                                             MsS ms) {
   try {
+    if (!pi.remember_encaps(p.encaps)) {
+      dev_println("[" + std::to_string(ms.v) +
+                  "] REJECTED: replayed encaps from " +
+                  std::string(peer_name.v));
+      return false;
+    }
     const secure_vector shared =
         pqkem_decaps(KEM_ALG_NAME, p.encaps, peer_globals::my_eph_sk());
-    pi.keys = derive_directional_keys_from_secret(
-        shared, std::string(key_context.v), /*i_am_initiator=*/false);
-    std::cerr << "[KEY] Derived for " << std::string(peer_name.v)
-              << " send=" << to_hex(pi.keys.send_key).substr(0, 16)
-              << " recv=" << to_hex(pi.keys.recv_key).substr(0, 16)
-              << " context=" << std::string(key_context.v) << " (encaps)\n";
+    pi.install_keys(derive_directional_keys_from_secret(
+        shared, std::string(key_context.v), /*i_am_initiator=*/false));
     dev_println("[" + std::to_string(ms.v) +
                 "] DEBUG decaps: my=" + peer_globals::my_username() +
                 " peer=" + std::string(peer_name.v) +
                 " context=" + std::string(key_context.v) +
                 " keysize=" + std::to_string(pi.keys.recv_key.size()));
-    pi.ready = true;
-    pi.identity_verified = true;
     return true;
   } catch (const std::exception &e) {
     dev_println("[" + std::to_string(ms.v) +
@@ -228,21 +224,14 @@ static bool try_handle_initiator_encaps(PeerInfo &pi, const Parsed &p,
     const std::vector<unsigned char> encaps_ct = enc_pair.first;
     const secure_vector shared = enc_pair.second;
 
-    pi.keys = derive_directional_keys_from_secret(
+    DirectionalSessionKeys fresh_keys = derive_directional_keys_from_secret(
         shared, std::string(key_context.v), /*i_am_initiator=*/true);
-    std::cerr << "[KEY] Derived for " << std::string(peer_name.v)
-              << " send=" << to_hex(pi.keys.send_key).substr(0, 16)
-              << " recv=" << to_hex(pi.keys.recv_key).substr(0, 16)
-              << " context=" << std::string(key_context.v) << " (encaps)\n";
 
     dev_println("[" + std::to_string(ms.v) +
                 "] DEBUG encaps: my=" + peer_globals::my_username() +
                 " peer=" + std::string(peer_name.v) +
                 " context=" + std::string(key_context.v) +
-                " keysize=" + std::to_string(pi.keys.send_key.size()));
-
-    pi.ready = true;
-    pi.identity_verified = true;
+                " keysize=" + std::to_string(fresh_keys.send_key.size()));
 
     std::vector<unsigned char> sig_data2;
     sig_data2.reserve(peer_globals::my_eph_pk().size() + p.session_id.size() +
@@ -271,11 +260,10 @@ static bool try_handle_initiator_encaps(PeerInfo &pi, const Parsed &p,
     auto frame_ptr = std::make_shared<std::vector<unsigned char>>(reply);
     {
       std::lock_guard<std::mutex> lk(runtime_globals::ssl_io_mtx());
-      if (!runtime_globals::ssl_stream())
+      if (!runtime_globals::enqueue_frame_locked(frame_ptr))
         return false;
-      async_write_frame(runtime_globals::ssl_stream(), frame_ptr,
-                        [frame_ptr](const std::error_code &, std::size_t) {});
     }
+    pi.install_keys(std::move(fresh_keys));
     pi.sent_hello = true;
 
     return true;

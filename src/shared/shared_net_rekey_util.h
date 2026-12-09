@@ -2,12 +2,21 @@
 #define SHARED_NET_REKEY_UTIL_H
 
 #include <Poco/Timestamp.h>
+#include <asio/basic_waitable_timer.hpp>
+#include <asio/dispatch.hpp>
 #include <asio/io_context.hpp>
 #include <asio/steady_timer.hpp>
+#include <asio/strand.hpp>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <system_error>
 #include <vector>
 
 constexpr uint32_t DEFAULT_REKEY_INTERVAL = 1024;
@@ -32,6 +41,39 @@ should_rekey(uint32_t sequence_number,
 [[nodiscard]] constexpr bool is_replay_attack(uint32_t received_seq,
                                               uint32_t expected_seq) noexcept {
   return received_seq < expected_seq;
+}
+
+enum class RecvSeqVerdict : uint8_t {
+  Accept,
+  Duplicate,
+  GapTooLarge,
+  Exhausted
+};
+
+[[nodiscard]] constexpr RecvSeqVerdict
+classify_recv_seq(uint32_t received_seq, uint32_t next_expected,
+                  uint32_t max_gap = DEFAULT_MAX_SEQ_GAP,
+                  uint32_t jitter_buffer = DEFAULT_SEQ_JITTER_BUFFER) noexcept {
+  if (received_seq == std::numeric_limits<uint32_t>::max())
+    return RecvSeqVerdict::Exhausted;
+  if (is_replay_attack(received_seq, next_expected))
+    return RecvSeqVerdict::Duplicate;
+  return is_sequence_gap_valid(received_seq, next_expected, max_gap,
+                               jitter_buffer)
+             ? RecvSeqVerdict::Accept
+             : RecvSeqVerdict::GapTooLarge;
+}
+
+[[nodiscard]] constexpr uint32_t
+next_expected_after(uint32_t accepted_seq) noexcept {
+  return accepted_seq + 1U;
+}
+
+[[nodiscard]] constexpr std::optional<uint32_t>
+reserve_send_seq(uint32_t &next_send) noexcept {
+  if (next_send == std::numeric_limits<uint32_t>::max())
+    return std::nullopt;
+  return next_send++;
 }
 
 [[nodiscard]] inline bool is_message_timeout_exceeded(
@@ -87,109 +129,193 @@ struct RateLimitState {
 }
 class RekeyTimer {
 public:
+  using Callback = std::function<void(const std::error_code &)>;
+
   explicit RekeyTimer(asio::io_context &io,
                       std::chrono::milliseconds interval =
                           std::chrono::milliseconds{DEFAULT_MESSAGE_TIMEOUT_MS})
-      : timer_{io, interval}, interval_ms_{interval}, active_{false} {}
+      : core_{std::make_shared<Core>(io, interval)} {}
 
   RekeyTimer(const RekeyTimer &) = delete;
   RekeyTimer &operator=(const RekeyTimer &) = delete;
   RekeyTimer(RekeyTimer &&) noexcept = default;
-  RekeyTimer &operator=(RekeyTimer &&) noexcept = default;
-
-  void start(std::function<void(const std::error_code &)> callback) {
-    callback_ = std::move(callback);
-    active_ = true;
-    schedule_next();
-  }
-
-  void stop() noexcept {
-    active_ = false;
-    std::error_code ec;
-    timer_.cancel(ec);
-  }
-
-  void reset() {
-    if (active_) {
+  RekeyTimer &operator=(RekeyTimer &&other) noexcept {
+    if (this != &other) {
       stop();
-      timer_.expires_after(interval_ms_);
-      active_ = true;
-      schedule_next();
+      core_ = std::move(other.core_);
     }
+    return *this;
   }
+  ~RekeyTimer() { stop(); }
 
-  [[nodiscard]] bool active() const noexcept { return active_; }
-
-  void set_interval(std::chrono::milliseconds interval) {
-    interval_ms_ = interval;
-    if (active_) {
-      reset();
-    }
-  }
-
-  [[nodiscard]] std::chrono::milliseconds interval() const noexcept {
-    return interval_ms_;
-  }
-
-private:
-  void schedule_next() {
-    if (!active_)
+  void start(Callback callback) {
+    if (!core_)
       return;
-
-    timer_.async_wait([this](const std::error_code &ec) {
-      if (ec || !active_)
+    const uint64_t gen =
+        core_->generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+    core_->active.store(true, std::memory_order_release);
+    asio::dispatch(core_->strand, [core = core_, cb = std::move(callback),
+                                   gen]() mutable {
+      if (core->generation.load(std::memory_order_acquire) != gen)
         return;
-
-      if (callback_) {
-        callback_(ec);
-      }
-
-      if (active_) {
-        timer_.expires_after(interval_ms_);
-        schedule_next();
-      }
+      core->callback = std::move(cb);
+      arm(core, gen);
     });
   }
 
-  asio::steady_timer timer_;
-  std::chrono::milliseconds interval_ms_;
-  std::function<void(const std::error_code &)> callback_;
-  bool active_;
+  void stop() noexcept {
+    if (!core_)
+      return;
+    core_->generation.fetch_add(1, std::memory_order_acq_rel);
+    core_->active.store(false, std::memory_order_release);
+    asio::dispatch(core_->strand, [core = core_] {
+      std::error_code ec;
+      core->timer.cancel(ec);
+    });
+  }
+
+  void reset() {
+    if (!core_ || !core_->active.load(std::memory_order_acquire))
+      return;
+    const uint64_t gen =
+        core_->generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+    asio::dispatch(core_->strand, [core = core_, gen] {
+      if (core->generation.load(std::memory_order_acquire) != gen)
+        return;
+      arm(core, gen);
+    });
+  }
+
+  [[nodiscard]] bool active() const noexcept {
+    return core_ && core_->active.load(std::memory_order_acquire);
+  }
+
+  void set_interval(std::chrono::milliseconds interval) {
+    if (!core_)
+      return;
+    core_->interval_ms.store(interval.count(), std::memory_order_release);
+    if (active())
+      reset();
+  }
+
+  [[nodiscard]] std::chrono::milliseconds interval() const noexcept {
+    return core_ ? std::chrono::milliseconds{core_->interval_ms.load(
+                       std::memory_order_acquire)}
+                 : std::chrono::milliseconds{0};
+  }
+
+private:
+  using Strand = asio::strand<asio::io_context::executor_type>;
+  using StrandTimer =
+      asio::basic_waitable_timer<std::chrono::steady_clock,
+                                 asio::wait_traits<std::chrono::steady_clock>,
+                                 Strand>;
+
+  struct Core {
+    Core(asio::io_context &io, std::chrono::milliseconds interval)
+        : strand{asio::make_strand(io)}, timer{strand},
+          interval_ms{interval.count()} {}
+
+    Strand strand;
+    StrandTimer timer;
+    std::atomic<std::chrono::milliseconds::rep> interval_ms;
+    std::atomic<uint64_t> generation{0};
+    std::atomic<bool> active{false};
+    Callback callback{};
+  };
+
+  static void arm(const std::shared_ptr<Core> &core, uint64_t gen) {
+    core->timer.expires_after(std::chrono::milliseconds{
+        core->interval_ms.load(std::memory_order_acquire)});
+    core->timer.async_wait([core, gen](const std::error_code &ec) {
+      if (ec || core->generation.load(std::memory_order_acquire) != gen)
+        return;
+
+      if (const Callback cb = core->callback; cb)
+        cb(ec);
+
+      if (core->generation.load(std::memory_order_acquire) == gen)
+        arm(core, gen);
+    });
+  }
+
+  std::shared_ptr<Core> core_;
 };
 
 class OneShotTimer {
 public:
-  explicit OneShotTimer(asio::io_context &io) : timer_{io}, armed_{false} {}
+  using Callback = std::function<void(const std::error_code &)>;
+
+  explicit OneShotTimer(asio::io_context &io)
+      : core_{std::make_shared<Core>(io)} {}
 
   OneShotTimer(const OneShotTimer &) = delete;
   OneShotTimer &operator=(const OneShotTimer &) = delete;
   OneShotTimer(OneShotTimer &&) noexcept = default;
-  OneShotTimer &operator=(OneShotTimer &&) noexcept = default;
+  OneShotTimer &operator=(OneShotTimer &&other) noexcept {
+    if (this != &other) {
+      cancel();
+      core_ = std::move(other.core_);
+    }
+    return *this;
+  }
+  ~OneShotTimer() { cancel(); }
 
-  void start(std::chrono::milliseconds delay,
-             std::function<void(const std::error_code &)> callback) {
-    armed_ = true;
-    timer_.expires_after(delay);
-    timer_.async_wait(
-        [this, cb = std::move(callback)](const std::error_code &ec) {
-          armed_ = false;
-          if (!ec && cb) {
-            cb(ec);
-          }
-        });
+  void start(std::chrono::milliseconds delay, Callback callback) {
+    if (!core_)
+      return;
+    const uint64_t gen =
+        core_->generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+    core_->armed.store(true, std::memory_order_release);
+    asio::dispatch(core_->strand, [core = core_, delay,
+                                   cb = std::move(callback), gen]() mutable {
+      if (core->generation.load(std::memory_order_acquire) != gen)
+        return;
+      core->timer.expires_after(delay);
+      core->timer.async_wait(
+          [core, gen, cb = std::move(cb)](const std::error_code &ec) {
+            if (core->generation.load(std::memory_order_acquire) != gen)
+              return;
+            core->armed.store(false, std::memory_order_release);
+            if (!ec && cb)
+              cb(ec);
+          });
+    });
   }
 
   void cancel() noexcept {
-    armed_ = false;
-    std::error_code ec;
-    timer_.cancel(ec);
+    if (!core_)
+      return;
+    core_->generation.fetch_add(1, std::memory_order_acq_rel);
+    core_->armed.store(false, std::memory_order_release);
+    asio::dispatch(core_->strand, [core = core_] {
+      std::error_code ec;
+      core->timer.cancel(ec);
+    });
   }
 
-  [[nodiscard]] bool active() const noexcept { return armed_; }
+  [[nodiscard]] bool active() const noexcept {
+    return core_ && core_->armed.load(std::memory_order_acquire);
+  }
 
 private:
-  asio::steady_timer timer_;
-  bool armed_;
+  using Strand = asio::strand<asio::io_context::executor_type>;
+  using StrandTimer =
+      asio::basic_waitable_timer<std::chrono::steady_clock,
+                                 asio::wait_traits<std::chrono::steady_clock>,
+                                 Strand>;
+
+  struct Core {
+    explicit Core(asio::io_context &io)
+        : strand{asio::make_strand(io)}, timer{strand} {}
+
+    Strand strand;
+    StrandTimer timer;
+    std::atomic<uint64_t> generation{0};
+    std::atomic<bool> armed{false};
+  };
+
+  std::shared_ptr<Core> core_;
 };
 
 class RekeyTimeoutManager {
@@ -212,27 +338,16 @@ public:
 
   void schedule_rekey(std::chrono::milliseconds delay,
                       std::function<void()> callback) {
-    auto timer = std::make_shared<OneShotTimer>(io_);
-    pending_timers_.push_back(timer);
-    timer->start(delay, [cb = std::move(callback),
-                         timer_keepalive = timer](const std::error_code &ec) {
-      if (!ec && cb) {
-        cb();
-      }
-    });
-    cleanup_completed_timers();
-  }
-
-  void cleanup_completed_timers() noexcept {
-    pending_timers_.erase(
-        std::remove_if(pending_timers_.begin(), pending_timers_.end(),
-                       [](const auto &t) { return !t->active(); }),
-        pending_timers_.end());
+    auto timer = std::make_shared<asio::steady_timer>(io_, delay);
+    timer->async_wait(
+        [timer, cb = std::move(callback)](const std::error_code &ec) {
+          if (!ec && cb)
+            cb();
+        });
   }
 
 private:
   asio::io_context &io_;
-  std::vector<std::shared_ptr<OneShotTimer>> pending_timers_;
 };
 
 #endif

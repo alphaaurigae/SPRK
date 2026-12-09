@@ -5,11 +5,16 @@
 #include "shared_common_util.h"
 #include "shared_net_rekey_util.h"
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <mutex>
+#include <openssl/crypto.h>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 struct PeerParsed;
 
@@ -22,6 +27,8 @@ struct PeerInfo {
   DirectionalSessionKeys keys{};
   uint32_t recv_seq = 0;
   uint32_t send_seq = 0;
+  uint64_t epoch = 0;
+  std::vector<std::array<unsigned char, SHA256_LEN>> seen_encaps{};
   uint64_t last_recv_time = 0;
   uint64_t last_send_time = 0;
   uint32_t rate_limit_counter = 0;
@@ -29,6 +36,46 @@ struct PeerInfo {
   bool ready = false;
   bool sent_hello = false;
   bool identity_verified = false;
+
+  static constexpr size_t MAX_SEEN_ENCAPS = 32;
+
+  void wipe_keys() noexcept {
+    if (!keys.send_key.empty())
+      OPENSSL_cleanse(keys.send_key.data(), keys.send_key.size());
+    if (!keys.recv_key.empty())
+      OPENSSL_cleanse(keys.recv_key.data(), keys.recv_key.size());
+    keys.send_key.clear();
+    keys.recv_key.clear();
+  }
+
+  void reset_channel() noexcept {
+    wipe_keys();
+    ready = false;
+    sent_hello = false;
+    send_seq = 0;
+    recv_seq = 0;
+    ++epoch;
+  }
+
+  void install_keys(DirectionalSessionKeys &&fresh) noexcept {
+    wipe_keys();
+    keys = std::move(fresh);
+    send_seq = 0;
+    recv_seq = 0;
+    ++epoch;
+    ready = true;
+    identity_verified = true;
+  }
+
+  [[nodiscard]] bool remember_encaps(std::span<const unsigned char> ct) {
+    const auto digest = fingerprint_sha256(ct);
+    if (std::ranges::find(seen_encaps, digest) != seen_encaps.end())
+      return false;
+    if (seen_encaps.size() >= MAX_SEEN_ENCAPS)
+      seen_encaps.erase(seen_encaps.begin());
+    seen_encaps.push_back(digest);
+    return true;
+  }
 };
 
 struct MsU {
@@ -46,7 +93,10 @@ struct PeerFpHexStr {
   explicit PeerFpHexStr(std::string_view s) noexcept : v(s) {}
 };
 
-static constexpr uint32_t REKEY_INTERVAL = 1024;
+#ifndef SPRK_REKEY_INTERVAL
+#define SPRK_REKEY_INTERVAL 1024
+#endif
+static constexpr uint32_t REKEY_INTERVAL = SPRK_REKEY_INTERVAL;
 static constexpr size_t MAX_PEERS = 256;
 static constexpr uint32_t RATE_LIMIT_MSGS = 100;
 static constexpr uint64_t RATE_LIMIT_WINDOW_MS = 1000;
@@ -163,12 +213,7 @@ bool detect_key_changes(const PeerInfo &pi, const Parsed &p, bool &pk_changed,
 }
 
 void handle_rekey(PeerInfo &pi, PeerNameStr peer_name, MsU ms) {
-  pi.recv_seq = 0;
-  pi.send_seq = 0;
-  pi.ready = false;
-  pi.sent_hello = false;
-  pi.keys.send_key.clear();
-  pi.keys.recv_key.clear();
+  pi.reset_channel();
   pi.identity_verified = false;
   std::cout << "[" << ms.v << "] peer " << std::string(peer_name.v)
             << " rekeyed\n";

@@ -5,7 +5,7 @@ set -euo pipefail
 POSITIONAL=()
 EXTRA_ARGS=()
 
-passthrough() { exec bin/client "$@"; }
+passthrough() { exec "${SPRK_BIN_DIR:-bin}"/client "$@"; }
 
 parse_args() {
 	while [[ $# -gt 0 ]]; do
@@ -41,7 +41,7 @@ main() {
 	print_status "Identity key: $SK_PATH"
 	print_status "Client cert:  $CERT_PATH"
 
-	CMD=(bin/client "$IP" "$PORT" "$USER" "$SK_PATH" "$CERT_PATH")
+	CMD=("${SPRK_BIN_DIR:-bin}"/client "$IP" "$PORT" "$USER" "$SK_PATH" "$CERT_PATH")
 	CMD+=("${EXTRA_ARGS[@]}")
 	print_status "Executing: ${CMD[*]}"
 	exec "${CMD[@]}"

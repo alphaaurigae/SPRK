@@ -144,6 +144,7 @@ attempt_connection_async(asio::io_context &io, ServerStr server, PortInt port,
               {
                 std::lock_guard<std::mutex> lk(runtime_globals::ssl_io_mtx());
                 runtime_globals::ssl_stream() = stream;
+                runtime_globals::reset_write_queue_locked();
               }
 
               std::vector<unsigned char> sig_data;

@@ -67,14 +67,8 @@ static void reset_peers_state() {
   // client_crypto_util.h): the local ephemeral keypair may be persisted
   // across the reconnect, but every peer relationship still needs to redo
   // its KEM exchange, since none of them were told this client disconnected.
-  for (auto &kv : peer_globals::peers()) {
-    kv.second.ready = false;
-    kv.second.sent_hello = false;
-    kv.second.send_seq = 0;
-    kv.second.recv_seq = 0;
-    kv.second.keys.send_key.clear();
-    kv.second.keys.recv_key.clear();
-  }
+  for (auto &kv : peer_globals::peers())
+    kv.second.reset_channel();
 }
 
 template <typename Work>

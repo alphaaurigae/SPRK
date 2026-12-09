@@ -71,20 +71,20 @@ inline bool handle_client_command(const std::string &line) {
 
     auto frame_ptr = std::make_shared<std::vector<unsigned char>>(f);
 
+    bool queued = false;
     {
       std::lock_guard<std::mutex> lk{runtime_globals::ssl_io_mtx()};
-      if (!runtime_globals::ssl_stream()) {
-        runtime_globals::is_connected() = false;
-        handle_disconnect(UsernameView{""}, FpHexView{""});
-        return true;
-      }
-      async_write_frame(runtime_globals::ssl_stream(), frame_ptr,
-                        [frame_ptr](const std::error_code &ec, std::size_t) {
-                          if (ec) {
-                            runtime_globals::is_connected() = false;
-                            handle_disconnect(UsernameView{""}, FpHexView{""});
-                          }
-                        });
+      queued = runtime_globals::enqueue_frame_locked(
+          frame_ptr, [](const std::error_code &ec) {
+            if (ec) {
+              runtime_globals::is_connected() = false;
+              handle_disconnect(UsernameView{""}, FpHexView{""});
+            }
+          });
+    }
+    if (!queued) {
+      runtime_globals::is_connected() = false;
+      handle_disconnect(UsernameView{""}, FpHexView{""});
     }
     return true;
   }
@@ -98,21 +98,20 @@ inline bool handle_client_command(const std::string &line) {
     const auto req = build_pubkey_request(who);
     auto frame_ptr = std::make_shared<std::vector<unsigned char>>(req);
 
+    bool queued = false;
     {
       std::lock_guard<std::mutex> lk(runtime_globals::ssl_io_mtx());
-      if (!runtime_globals::ssl_stream()) {
-        runtime_globals::is_connected() = false;
-        handle_disconnect(UsernameView{who}, FpHexView{""});
-        return true;
-      }
-      async_write_frame(
-          runtime_globals::ssl_stream(), frame_ptr,
-          [frame_ptr, who](const std::error_code &ec, std::size_t) {
+      queued = runtime_globals::enqueue_frame_locked(
+          frame_ptr, [who](const std::error_code &ec) {
             if (ec) {
               runtime_globals::is_connected() = false;
               handle_disconnect(UsernameView{who}, FpHexView{""});
             }
           });
+    }
+    if (!queued) {
+      runtime_globals::is_connected() = false;
+      handle_disconnect(UsernameView{who}, FpHexView{""});
     }
     return true;
   }

@@ -160,6 +160,18 @@ inline bool update_peer_state(PeerInfo &pi, const Parsed &p,
   if (!check_rate_and_signature(pi, p, PeerNameView{peer_name.v}, ms))
     return false;
 
+  const bool bare_untargeted_hello = p.encaps.empty() && p.target_fp.empty();
+  const bool same_eph_pk =
+      !pi.eph_pk.empty() && pi.eph_pk.size() == p.eph_pk.size() &&
+      std::equal(pi.eph_pk.begin(), pi.eph_pk.end(), p.eph_pk.begin());
+  if (bare_untargeted_hello && same_eph_pk && pi.ready &&
+      peer_globals::my_fp_hex() < std::string(peer_fp_hex.v)) {
+    dev_println("[" + std::to_string(ms.v) + "] peer " +
+                std::string(peer_name.v) +
+                " re-announced; initiator resets channel");
+    pi.reset_channel();
+  }
+
   bool pk_changed = false;
   bool has_new_encaps = false;
   bool needs_key_handling = false;
@@ -198,9 +210,7 @@ inline void maybe_send_list_request(const Parsed &p) {
     const auto frame = build_frame(req);
     auto frame_ptr = std::make_shared<std::vector<unsigned char>>(frame);
     std::lock_guard<std::mutex> lk(runtime_globals::ssl_io_mtx());
-    if (runtime_globals::ssl_stream())
-      async_write_frame(runtime_globals::ssl_stream(), frame_ptr,
-                        [frame_ptr](const std::error_code &, std::size_t) {});
+    (void)runtime_globals::enqueue_frame_locked(frame_ptr);
   }
 }
 
@@ -313,7 +323,7 @@ inline void handle_hello(const Parsed &p) {
         // to. Without this, a responder who is not the one who rekeyed (or
         // who just reconnected) has no way to prompt the initiator to redo
         // the KEM exchange, and the channel silently stalls forever.
-        send_current_hello_announcement();
+        send_targeted_hello_announcement(from_hex(peer_fp_hex));
       }
     } else
       log_awaiting_encaps(PeerNameView{peer_name}, MsU{ms});
@@ -355,13 +365,6 @@ inline std::optional<PeerInfo *> validate_peer(const Parsed &p,
     return std::nullopt;
   }
 
-  if (!check_rate_limit(pi)) [[unlikely]] {
-    dev_println("[" + std::to_string(ms.v) +
-                "] REJECTED: rate limit exceeded for " +
-                std::string(peer_from.v));
-    return std::nullopt;
-  }
-
   return &pi;
 }
 
@@ -391,32 +394,38 @@ inline std::vector<unsigned char> build_aad_seq(SenderFpHexIn sender_fp_hex,
   return std::vector<unsigned char>(aad_s.begin(), aad_s.end());
 }
 
-inline bool handle_sequence(PeerInfo &pi, SeqU64 seq, MsU ms,
-                            PeerFromIn peer_from) {
-  if (is_replay_attack(seq.v, pi.recv_seq)) [[unlikely]] {
-    dev_println("[" + std::to_string(ms.v) + "] REJECTED: replay attack from " +
+inline bool validate_sequence(const PeerInfo &pi, SeqU64 seq, MsU ms,
+                              PeerFromIn peer_from) {
+  const auto seq32 = static_cast<uint32_t>(seq.v);
+  switch (classify_recv_seq(seq32, pi.recv_seq, DEFAULT_MAX_SEQ_GAP,
+                            DEFAULT_SEQ_JITTER_BUFFER)) {
+  case RecvSeqVerdict::Accept:
+    break;
+  case RecvSeqVerdict::Duplicate:
+    dev_println("[" + std::to_string(ms.v) +
+                "] REJECTED: duplicate/replayed seq from " +
                 std::string(peer_from.v) + " seq=" + std::to_string(seq.v) +
                 " < " + std::to_string(pi.recv_seq));
     return false;
-  }
-
-  if (!is_sequence_gap_valid(seq.v, pi.recv_seq, DEFAULT_MAX_SEQ_GAP,
-                             DEFAULT_SEQ_JITTER_BUFFER)) [[unlikely]] {
+  case RecvSeqVerdict::GapTooLarge:
     dev_println("[" + std::to_string(ms.v) +
                 "] REJECTED: seq gap too large from " +
                 std::string(peer_from.v) + " got=" + std::to_string(seq.v) +
                 " expected=" + std::to_string(pi.recv_seq));
     return false;
+  case RecvSeqVerdict::Exhausted:
+    dev_println("[" + std::to_string(ms.v) +
+                "] REJECTED: seq space exhausted from " +
+                std::string(peer_from.v));
+    return false;
   }
 
-  if (seq.v != pi.recv_seq) [[unlikely]] {
+  if (seq32 != pi.recv_seq) [[unlikely]] {
     dev_println("[" + std::to_string(ms.v) +
-                "] INFO: accepted out-of-order/skipped seq from " +
+                "] INFO: accepting skipped seq from " +
                 std::string(peer_from.v) + " got=" + std::to_string(seq.v) +
                 " expected=" + std::to_string(pi.recv_seq));
   }
-
-  pi.recv_seq = seq.v;
   return true;
 }
 
@@ -427,58 +436,74 @@ inline void handle_chat(const Parsed &p) {
   std::cerr << "[" << ms << "] handle_chat: from=" << peer_from
             << " seq=" << p.seq << " ct_len=" << p.ciphertext.size() << "\n";
 
-  auto pi_opt = validate_peer(p, PeerFromIn{peer_from}, MsU{ms});
-  if (!pi_opt)
-    return;
-  PeerInfo *pi = *pi_opt;
+  std::string sender_fp_hex;
+  std::string msg;
+  {
+    const std::lock_guard<std::mutex> lk(peer_globals::peers_mtx());
 
-  if (is_message_timeout_exceeded(pi->last_recv_time, ms,
-                                  DEFAULT_MESSAGE_TIMEOUT_MS)) [[unlikely]]
-    dev_println("[" + std::to_string(ms) + "] WARNING: large time gap from " +
-                peer_from);
+    auto pi_opt = validate_peer(p, PeerFromIn{peer_from}, MsU{ms});
+    if (!pi_opt)
+      return;
+    PeerInfo *pi = *pi_opt;
 
-  if (!handle_sequence(*pi, SeqU64{p.seq}, MsU{ms}, PeerFromIn{peer_from}))
-      [[unlikely]]
-    return;
-
-  try {
-    const std::string sender_fp_hex = compute_sender_fp_hex(*pi);
-    const auto aad = build_aad_seq(SenderFpHexIn{sender_fp_hex}, SeqU64{p.seq});
-
-    const auto pt = aead_decrypt(pi->keys.recv_key, p.ciphertext, aad, p.nonce);
-    if (pt.empty()) [[unlikely]] {
-      dev_println("[" + std::to_string(ms) +
-                  "] handle_chat: aead_decrypt returned empty for " +
+    if (is_message_timeout_exceeded(pi->last_recv_time, ms,
+                                    DEFAULT_MESSAGE_TIMEOUT_MS)) [[unlikely]]
+      dev_println("[" + std::to_string(ms) + "] WARNING: large time gap from " +
                   peer_from);
+
+    if (!validate_sequence(*pi, SeqU64{p.seq}, MsU{ms}, PeerFromIn{peer_from}))
+        [[unlikely]]
+      return;
+
+    try {
+      sender_fp_hex = compute_sender_fp_hex(*pi);
+      const auto aad =
+          build_aad_seq(SenderFpHexIn{sender_fp_hex}, SeqU64{p.seq});
+
+      const auto pt =
+          aead_decrypt(pi->keys.recv_key, p.ciphertext, aad, p.nonce);
+
+      pi->recv_seq = next_expected_after(p.seq);
+      pi->last_recv_time = ms;
+
+      if (pt.empty()) [[unlikely]] {
+        dev_println("[" + std::to_string(ms) +
+                    "] handle_chat: aead_decrypt returned empty for " +
+                    peer_from);
+        return;
+      }
+      if (pt.size() > 65535) [[unlikely]] {
+        dev_println("[" + std::to_string(ms) +
+                    "] REJECTED: invalid plaintext size from " + peer_from);
+        return;
+      }
+      if (!check_rate_limit(*pi)) [[unlikely]] {
+        dev_println("[" + std::to_string(ms) +
+                    "] REJECTED: rate limit exceeded for " + peer_from);
+        return;
+      }
+
+      msg.assign(pt.begin(), pt.end());
+    } catch (const std::exception &) {
+      std::cerr << "[" << ms << "] decrypt failed from=" << peer_from
+                << " seq=" << p.seq << "\n";
       return;
     }
-    if (pt.size() > 65535) [[unlikely]] {
-      dev_println("[" + std::to_string(ms) +
-                  "] REJECTED: invalid plaintext size from " + peer_from);
-      return;
-    }
+  }
 
-    const std::string msg(pt.begin(), pt.end());
-    const std::string ts = format_hhmmss(ms);
+  const std::string ts = format_hhmmss(ms);
 
-    if (peer_from == peer_globals::my_username()) [[unlikely]] {
-      std::cout << "[" << ts << "] [sent] " << msg << "\n";
-    } else {
-      const std::string shortfp =
-          sender_fp_hex.empty()
-              ? "(no fp)"
-              : sender_fp_hex.substr(
-                    0, std::min<size_t>(10, sender_fp_hex.size()));
-      std::cout << "[" << ts << "] [" << peer_from << " " << shortfp << "] "
-                << msg << "\n";
-      std::cout.flush();
-    }
-
-    pi->last_recv_time = ms;
-  } catch (const std::exception &) {
-    std::cerr << "[" << ms << "] decrypt failed from=" << peer_from
-              << " seq=" << p.seq << "\n";
-    return;
+  if (peer_from == peer_globals::my_username()) [[unlikely]] {
+    std::cout << "[" << ts << "] [sent] " << msg << "\n";
+  } else {
+    const std::string shortfp =
+        sender_fp_hex.empty()
+            ? "(no fp)"
+            : sender_fp_hex.substr(0,
+                                   std::min<size_t>(10, sender_fp_hex.size()));
+    std::cout << "[" << ts << "] [" << peer_from << " " << shortfp << "] "
+              << msg << "\n";
+    std::cout.flush();
   }
 }
 
@@ -555,55 +580,79 @@ inline bool send_message_to_peer(const std::string &msg,
     return true;
   }
 
-  const secure_vector nonce =
-      derive_nonce_from_session(ctx.session_key, ctx.seq);
+  std::vector<unsigned char> frame;
+  try {
+    const secure_vector nonce =
+        derive_nonce_from_session(ctx.session_key, ctx.seq);
 
-  const auto ct = aead_encrypt_with_nonce(
-      ctx.session_key,
-      std::span<const unsigned char>(
-          reinterpret_cast<const unsigned char *>(msg.data()), msg.size()),
-      std::span<const unsigned char>(ctx.aad.data(), ctx.aad.size()), nonce);
+    const auto ct = aead_encrypt_with_nonce(
+        ctx.session_key,
+        std::span<const unsigned char>(
+            reinterpret_cast<const unsigned char *>(msg.data()), msg.size()),
+        std::span<const unsigned char>(ctx.aad.data(), ctx.aad.size()), nonce);
 
-  const auto frame =
-      build_chat(ctx.target_username, peer_globals::my_username(),
-                 compute_fingerprint_array(peer_globals::my_identity_pk()),
-                 ctx.seq, nonce, ct);
-  auto frame_ptr = std::make_shared<std::vector<unsigned char>>(frame);
-  {
-    std::lock_guard<std::mutex> lk(runtime_globals::ssl_io_mtx());
-    if (!runtime_globals::ssl_stream()) {
-      runtime_globals::is_connected() = false;
-      handle_disconnect(UsernameView{ctx.target_username},
-                        FpHexView{recipient_fp.value});
-      return false;
-    }
+    frame = build_chat(ctx.target_username, peer_globals::my_username(),
+                       compute_fingerprint_array(peer_globals::my_identity_pk()),
+                       ctx.seq, nonce, ct);
+  } catch (const std::exception &e) {
     std::cerr << "[" << get_current_timestamp_ms()
-              << "] send_message_to_peer: async_write_frame to "
+              << "] send_message_to_peer: seal failed for target="
               << ctx.target_username << " seq=" << ctx.seq
-              << " frame_len=" << frame.size() << "\n";
-    async_write_frame(
-        runtime_globals::ssl_stream(), frame_ptr,
-        [frame_ptr, target = ctx.target_username,
-         fp = recipient_fp.value](const std::error_code &ec, std::size_t) {
-          if (ec) {
-            std::cerr << "[" << get_current_timestamp_ms()
-                      << "] send_message_to_peer: async_write_frame ec="
-                      << ec.message() << " target=" << target << "\n";
-            runtime_globals::is_connected() = false;
-            handle_disconnect(UsernameView{target}, FpHexView{fp});
-          } else {
-            std::cerr << "[" << get_current_timestamp_ms()
-                      << "] send_message_to_peer: write completed to " << target
-                      << "\n";
-          }
-        });
+              << " error=" << e.what() << "\n";
+    return true;
   }
 
+  const size_t frame_len = frame.size();
+  auto frame_ptr = std::make_shared<std::vector<unsigned char>>(std::move(frame));
+
+  enum class Outcome : uint8_t { Queued, Stale, NoStream };
+  Outcome outcome = Outcome::Queued;
   {
-    const std::lock_guard<std::mutex> lk(peer_globals::peers_mtx());
-    auto &pi = peer_globals::peers()[recipient_fp.value];
-    pi.send_seq++;
-    pi.last_send_time = get_current_timestamp_ms();
+    const std::lock_guard<std::mutex> plk(peer_globals::peers_mtx());
+    const auto it = peer_globals::peers().find(recipient_fp.value);
+    if (it == peer_globals::peers().end() || !it->second.ready ||
+        it->second.epoch != ctx.epoch) {
+      outcome = Outcome::Stale;
+    } else {
+      it->second.last_send_time = get_current_timestamp_ms();
+      const std::lock_guard<std::mutex> io_lk(runtime_globals::ssl_io_mtx());
+      std::cerr << "[" << get_current_timestamp_ms()
+                << "] send_message_to_peer: enqueue frame to "
+                << ctx.target_username << " seq=" << ctx.seq
+                << " frame_len=" << frame_len << "\n";
+      const bool queued = runtime_globals::enqueue_frame_locked(
+          frame_ptr, [target = ctx.target_username,
+                      fp = recipient_fp.value](const std::error_code &ec) {
+            if (ec) {
+              std::cerr << "[" << get_current_timestamp_ms()
+                        << "] send_message_to_peer: async_write_frame ec="
+                        << ec.message() << " target=" << target << "\n";
+              runtime_globals::is_connected() = false;
+              handle_disconnect(UsernameView{target}, FpHexView{fp});
+            } else {
+              std::cerr << "[" << get_current_timestamp_ms()
+                        << "] send_message_to_peer: write completed to "
+                        << target << "\n";
+            }
+          });
+      if (!queued)
+        outcome = Outcome::NoStream;
+    }
+  }
+
+  if (outcome == Outcome::NoStream) {
+    runtime_globals::is_connected() = false;
+    handle_disconnect(UsernameView{ctx.target_username},
+                      FpHexView{recipient_fp.value});
+    return false;
+  }
+
+  if (outcome == Outcome::Stale) {
+    std::cerr << "[" << get_current_timestamp_ms()
+              << "] send_message_to_peer: channel changed during send, "
+                 "dropped seq="
+              << ctx.seq << " target=" << ctx.target_username << "\n";
+    return true;
   }
 
   const std::string ts = format_hhmmss(get_current_timestamp_ms());

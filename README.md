@@ -3,9 +3,6 @@
 Experimental post-quantum end-to-end encrypted chat system: ML-DSA-87 signatures, ML-KEM-768 KEM,
 X25519MLKEM768 hybrid TLS 1.3. Native OpenSSL 3.5+ -- no liboqs, no oqs-provider.
 
-> See `docs/CONTINUATION_NOTES.md` for the full engineering history, every finding, every fix, and
-> exact next steps. See `docs/TODO.md` for the current verified status and open items.
-
 ## Overview
 Client-server relay with client-side E2E encryption. Server coordinates connections but cannot decrypt.
 TOFU trust model with SHA-256 fingerprints. Auto key exchange, forward secrecy via ephemeral rotation,
